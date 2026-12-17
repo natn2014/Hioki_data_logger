@@ -664,7 +664,6 @@ class MainWindow(QDialog):
         self.lower_limit = 0.0
         self.upper_limit = 1000.0
         self.cleaned_model = ""
-        self.last_db_insert_time = None
         # Measure-display behaviour in standby (probes lifted → meter reads
         # over-range/OL). True = keep showing the last reading (default, as
         # before); False = release the display to 0. Persisted in config.
@@ -1809,11 +1808,9 @@ class MainWindow(QDialog):
                 pass_result, result_text = self.compare_spec(msg)
             cleaned_model = self.cleaned_model.strip()
 
-            current_time = datetime.now()
-            can_insert = (self.last_db_insert_time is None or
-                         (current_time - self.last_db_insert_time).total_seconds() >= 5)
+            current_time = datetime.now()   # the measurement time: CSV and DB both get it
 
-            print(f"DEBUG: cleaned_model='{cleaned_model}', can_insert={can_insert}, value={msg}")
+            print(f"DEBUG: cleaned_model='{cleaned_model}', value={msg}")
 
             # Ensure model is set; if empty, prompt once at record time
             if not cleaned_model:
@@ -1848,24 +1845,26 @@ class MainWindow(QDialog):
                 csv_status = tr("csv_error", e=e)
                 print(f"CSV write error: {e}")
 
-            if cleaned_model and can_insert:
+            # Every result is uploaded (or queued if the server is down), stamped
+            # with its measurement time. There used to be a 5 s throttle here
+            # ("Waiting for 10s interval") that silently dropped readings: the
+            # seq 2 probe lands inside that window, so many seq 2 results never
+            # reached the server — only the CSV had them.
+            if cleaned_model:
                 try:
                     print(f"DEBUG: Uploading to DB - Model: {cleaned_model}, Value: {resistance_value}, Status: {status_for_db}")
                     # Use async upload to prevent GUI hang
                     self.db_manager.upload_async(cleaned_model, resistance_value, status_for_db,
                                                  self.on_upload_complete, point=p_name, seq=p_seq,
-                                                 lower=p_lower, upper=p_upper)
-                    self.last_db_insert_time = current_time
+                                                 lower=p_lower, upper=p_upper,
+                                                 measured_at=current_time)
                     db_status = tr("db_uploading")
                 except Exception as e:
                     db_status = tr("db_error", e=e)
                     print(f"Database upload error: {e}")
-            elif not cleaned_model:
+            else:
                 db_status = tr("db_no_model")
                 print("DEBUG: No model set - click Model button to enter model name")
-            else:
-                db_status = tr("db_wait")
-                print(f"DEBUG: Waiting for 10s interval - last insert was {(current_time - self.last_db_insert_time).total_seconds():.1f}s ago")
 
             value_text = f"{resistance_value:.3f}" if isinstance(resistance_value, float) else str(msg)
             self.append_result(time_str, p_name, value_text, pass_result, result_text,

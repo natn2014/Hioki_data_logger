@@ -124,8 +124,17 @@ class DBUploadManager:
 
     # ── Queue management ──────────────────────────────────────────────────────
 
+    @staticmethod
+    def _measured_at(record):
+        """When a queued reading was taken (its stored timestamp), or None."""
+        try:
+            return datetime.fromisoformat(record["timestamp"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
     def add_pending_upload(self, model, value, status,
-                           point=None, seq=None, lower=None, upper=None):
+                           point=None, seq=None, lower=None, upper=None,
+                           measured_at=None):
         with self.upload_lock:
             record = {
                 "model":         model,
@@ -135,7 +144,7 @@ class DBUploadManager:
                 "seq":           seq,
                 "lower":         lower,
                 "upper":         upper,
-                "timestamp":     datetime.now().isoformat(),
+                "timestamp":     (measured_at or datetime.now()).isoformat(),
                 "retry_count":   0,
             }
             self.pending_uploads.append(record)
@@ -157,12 +166,16 @@ class DBUploadManager:
     # ── Immediate upload ──────────────────────────────────────────────────────
 
     def upload_async(self, model, value, status, callback=None,
-                     point=None, seq=None, lower=None, upper=None):
-        """Upload in background. If server is known down, queue directly."""
+                     point=None, seq=None, lower=None, upper=None, measured_at=None):
+        """Upload in background. If server is known down, queue directly.
+        The reading is stamped with when it was taken (measured_at — pass the
+        same time the CSV row got, so both match exactly), so a queued reading
+        keeps its real time when it finally uploads."""
+        measured_at = measured_at or datetime.now()
         if not self.server_reachable:
             # Skip the network attempt — just queue it.
             count = self.add_pending_upload(model, value, status,
-                                            point, seq, lower, upper)
+                                            point, seq, lower, upper, measured_at)
             wait  = int(self.seconds_until_retry())
             msg   = f"Server down — queued ({count} pending, retry in {wait}s)"
             if self.parent_signals:
@@ -173,7 +186,7 @@ class DBUploadManager:
             try:
                 insert_to_mssql(model, value, status,
                                 point=point, seq=seq, lower=lower, upper=upper,
-                                timeout=self.UPLOAD_TIMEOUT)
+                                timeout=self.UPLOAD_TIMEOUT, measured_at=measured_at)
                 self._mark_server_up()
                 print(f"[DBUploadManager] Upload OK: {model}={value}")
                 if self.parent_signals:
@@ -185,13 +198,13 @@ class DBUploadManager:
                     self._park_failed([{
                         "model": model, "value": value, "status": status,
                         "point": point, "seq": seq, "lower": lower, "upper": upper,
-                        "timestamp": datetime.now().isoformat(), "retry_count": 0,
+                        "timestamp": measured_at.isoformat(), "retry_count": 0,
                     }], e)
                     if self.parent_signals:
                         self.parent_signals.upload_rejected.emit(1, str(e))
                     return
                 count = self.add_pending_upload(model, value, status,
-                                                point, seq, lower, upper)
+                                                point, seq, lower, upper, measured_at)
                 self._mark_server_down()
                 print(f"[DBUploadManager] Upload failed ({count} pending): {e}")
                 if self.parent_signals:
@@ -240,6 +253,7 @@ class DBUploadManager:
                             point=record.get('point'), seq=record.get('seq'),
                             lower=record.get('lower'), upper=record.get('upper'),
                             timeout=self.UPLOAD_TIMEOUT,
+                            measured_at=self._measured_at(record),
                         )
                         with self.upload_lock:
                             if record in self.pending_uploads:
